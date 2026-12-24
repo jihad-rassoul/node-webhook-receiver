@@ -1,8 +1,14 @@
 {
   "name": "node-webhook-receiver",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Recebedor de webhooks com HMAC e idempotência — projeto de portfólio",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node test.js" },
-  "license": "MIT"
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
 }

@@ -1,59 +1,124 @@
-// Recebedor de webhooks em Node puro (sem dependências).
-// Valida assinatura HMAC, evita processar o mesmo evento duas vezes
-// (idempotência) e responde rápido — padrão de integração real.
+// Recebedor de webhooks em Node puro (zero dependências).
+//
+// Garantias que um receptor de webhook precisa dar em produção:
+//  1. Autenticidade  — assinatura HMAC-SHA256 conferida em tempo constante.
+//  2. Idempotência   — o mesmo evento entregue 2x (retry do emissor) é
+//                      processado 1x; a marca de "processado" só é gravada
+//                      DEPOIS do sucesso, para um erro não bloquear o retry.
+//  3. Resposta rápida e previsível — códigos HTTP corretos por tipo de erro.
+//  4. Observabilidade — log estruturado em JSON com request-id por requisição.
 "use strict";
 const http = require("node:http");
 const crypto = require("node:crypto");
 
-const SEGREDO = process.env.WEBHOOK_SECRET || "segredo-de-exemplo";
-const eventosProcessados = new Set();
+const LIMITE_CORPO_BYTES = 64 * 1024; // payload de webhook é pequeno; acima disso é abuso/erro
+const MAX_EVENTOS_LEMBRADOS = 10_000; // teto da memória de idempotência (ver README: trade-off)
 
-function assinaturaValida(corpo, assinatura) {
-  const esperada = crypto.createHmac("sha256", SEGREDO).update(corpo).digest("hex");
-  const a = Buffer.from(esperada), b = Buffer.from(assinatura || "");
+function log(nivel, msg, campos = {}) {
+  process.stdout.write(JSON.stringify({ ts: new Date().toISOString(), nivel, msg, ...campos }) + "\n");
+}
+
+function assinaturaValida(corpo, assinatura, segredo) {
+  const esperada = crypto.createHmac("sha256", segredo).update(corpo).digest("hex");
+  const a = Buffer.from(esperada);
+  const b = Buffer.from(assinatura || "");
+  // timingSafeEqual exige mesmo tamanho; o check de tamanho vaza só o
+  // comprimento esperado, que é público (hex de SHA-256 = 64 chars).
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function processarEvento(evento) {
-  // Aqui entraria a regra real (atualizar pedido, avisar outro sistema...).
-  console.log(`[webhook] ${evento.tipo} id=${evento.id}`);
-  return { ok: true };
+  // Ponto de extensão: aqui entraria a regra real (atualizar pedido,
+  // publicar numa fila, avisar outro sistema). Lançar exceção aqui faz o
+  // receptor responder 500 SEM marcar o evento — o emissor pode reenviar.
+  log("info", "evento processado", { evento_id: evento.id, tipo: evento.tipo });
 }
 
-const servidor = http.createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({ status: "ok" }));
+function criarServidor({ segredo, processar = processarEvento } = {}) {
+  if (!segredo) throw new Error("segredo do webhook é obrigatório (WEBHOOK_SECRET)");
+  const processados = new Set();
+
+  function lembrar(id) {
+    processados.add(id);
+    if (processados.size > MAX_EVENTOS_LEMBRADOS) {
+      // Set preserva ordem de inserção: remove o mais antigo.
+      processados.delete(processados.values().next().value);
+    }
   }
-  if (req.method !== "POST" || req.url !== "/webhook") {
-    res.writeHead(404); return res.end("not found");
-  }
-  let corpo = "";
-  req.on("data", parte => { corpo += parte; });
-  req.on("end", () => {
-    if (!assinaturaValida(corpo, req.headers["x-assinatura"])) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ erro: "assinatura invalida" }));
+
+  return http.createServer((req, res) => {
+    const requestId = req.headers["x-request-id"] || crypto.randomUUID();
+    const responder = (status, corpo) => {
+      res.writeHead(status, { "Content-Type": "application/json", "x-request-id": requestId });
+      res.end(JSON.stringify(corpo));
+    };
+
+    if (req.method === "GET" && req.url === "/health") {
+      return responder(200, { status: "ok" });
     }
-    let evento;
-    try { evento = JSON.parse(corpo); }
-    catch { res.writeHead(400); return res.end(JSON.stringify({ erro: "json invalido" })); }
-    if (!evento.id || !evento.tipo) {
-      res.writeHead(400); return res.end(JSON.stringify({ erro: "id e tipo obrigatorios" }));
+    if (req.method !== "POST" || req.url !== "/webhook") {
+      return responder(404, { erro: "rota nao encontrada" });
     }
-    if (eventosProcessados.has(evento.id)) {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ ok: true, duplicado: true }));
-    }
-    eventosProcessados.add(evento.id);
-    processarEvento(evento);
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true }));
+
+    const partes = [];
+    let tamanho = 0;
+    req.on("data", (parte) => {
+      tamanho += parte.length;
+      if (tamanho > LIMITE_CORPO_BYTES) {
+        log("warn", "payload acima do limite", { request_id: requestId, tamanho });
+        responder(413, { erro: "payload muito grande" });
+        req.destroy();
+        return;
+      }
+      partes.push(parte);
+    });
+    req.on("end", () => {
+      if (res.writableEnded) return;
+      const corpo = Buffer.concat(partes).toString("utf8");
+
+      if (!assinaturaValida(corpo, req.headers["x-assinatura"], segredo)) {
+        log("warn", "assinatura invalida", { request_id: requestId });
+        return responder(401, { erro: "assinatura invalida" });
+      }
+      let evento;
+      try {
+        evento = JSON.parse(corpo);
+      } catch {
+        return responder(400, { erro: "json invalido" });
+      }
+      if (!evento.id || !evento.tipo) {
+        return responder(400, { erro: "id e tipo sao obrigatorios" });
+      }
+      if (processados.has(evento.id)) {
+        log("info", "evento duplicado ignorado", { request_id: requestId, evento_id: evento.id });
+        return responder(200, { ok: true, duplicado: true });
+      }
+      try {
+        processar(evento);
+      } catch (erro) {
+        // Não marca como processado: o retry do emissor tem que funcionar.
+        log("error", "falha ao processar evento", { request_id: requestId, evento_id: evento.id, erro: String(erro) });
+        return responder(500, { erro: "falha interna ao processar" });
+      }
+      lembrar(evento.id);
+      return responder(200, { ok: true });
+    });
   });
-});
+}
 
 if (require.main === module) {
-  const porta = process.env.PORT || 3000;
-  servidor.listen(porta, () => console.log(`Webhook receiver em http://localhost:${porta}`));
+  const segredo = process.env.WEBHOOK_SECRET;
+  if (!segredo) {
+    console.error("Defina WEBHOOK_SECRET antes de subir (nunca use segredo fixo no código).");
+    process.exit(1);
+  }
+  const porta = Number(process.env.PORT || 3000);
+  const servidor = criarServidor({ segredo });
+  servidor.listen(porta, () => log("info", "webhook receiver ouvindo", { porta }));
+  // Shutdown gracioso: para de aceitar e deixa as requisições em andamento terminar.
+  for (const sinal of ["SIGTERM", "SIGINT"]) {
+    process.on(sinal, () => servidor.close(() => process.exit(0)));
+  }
 }
-module.exports = { servidor, assinaturaValida };
+
+module.exports = { criarServidor, assinaturaValida, LIMITE_CORPO_BYTES };
