@@ -62,18 +62,27 @@ function criarServidor({ segredo, processar = processarEvento } = {}) {
 
     const partes = [];
     let tamanho = 0;
+    let acimaDoLimite = false;
     req.on("data", (parte) => {
       tamanho += parte.length;
       if (tamanho > LIMITE_CORPO_BYTES) {
-        log("warn", "payload acima do limite", { request_id: requestId, tamanho });
-        responder(413, { erro: "payload muito grande" });
-        req.destroy();
+        // Não guarda mais nada, mas continua drenando: responder 413 e
+        // destruir a conexão com o cliente ainda enviando pode virar
+        // ECONNRESET no cliente (foi o que quebrou o CI no Node 20),
+        // e ele nunca vê o 413. Drenar até o fim garante a resposta.
+        if (!acimaDoLimite) {
+          acimaDoLimite = true;
+          partes.length = 0;
+          log("warn", "payload acima do limite", { request_id: requestId, tamanho });
+        }
         return;
       }
       partes.push(parte);
     });
     req.on("end", () => {
-      if (res.writableEnded) return;
+      if (acimaDoLimite) {
+        return responder(413, { erro: "payload muito grande" });
+      }
       const corpo = Buffer.concat(partes).toString("utf8");
 
       if (!assinaturaValida(corpo, req.headers["x-assinatura"], segredo)) {

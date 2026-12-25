@@ -17,7 +17,12 @@ before(async () => {
   await new Promise((r) => servidor.listen(0, r));
   base = `http://localhost:${servidor.address().port}`;
 });
-after(() => servidor.close());
+after(async () => {
+  // fetch mantém sockets keep-alive abertos; sem fechar as conexões o
+  // processo de teste pode ficar pendurado esperando o servidor encerrar.
+  servidor.closeAllConnections();
+  await new Promise((r) => servidor.close(r));
+});
 
 const enviar = (corpo, assinatura = assinar(corpo)) =>
   fetch(base + "/webhook", { method: "POST", headers: { "Content-Type": "application/json", "x-assinatura": assinatura }, body: corpo });
